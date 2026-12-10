@@ -34,22 +34,24 @@ What maps where
 =========================  ==============================================================
 IDS                        contents
 =========================  ==============================================================
-``equilibrium``            per time slice: Ip, q95/q0, psi axis/boundary, magnetic axis,
+``equilibrium``            per time slice: solve status (convergence.result), Ip, q95/q0, psi axis/boundary, magnetic axis,
                            boundary contour + shape, X-points, strike points, the G-S
                            source profiles (F, FF', p, p') and the flux-surface averages
                            from ``equil.get_fsa()`` -- q, F, <1/R>, <1/R^2>, dV/dpsi,
                            per-surface R_inboard/R_outboard, elongation, triangularity
                            -- plus the **2-D (R,Z) maps**: psi, B_r/B_phi/B_z, j_phi
-``core_profiles``          TORAX: Te/Ti/ne/ni, q, pressure, psi(rho), toroidal current
+``core_profiles``          occurrence 0, at the TokaMaker timepoints on psi_N (what the
+                           coupling used), and occurrence 1, at every TORAX output time
+                           on TORAX's rho_norm. TORAX: Te/Ti/ne/ni, q, pressure, psi(rho), toroidal current
                            density j_phi, parallel conductivity, Z_eff, radial E field;
                            ion[0] the bundled main ion (mass A_i, charge, toroidal
                            rotation, neoclassical poloidal velocity), ion[1:] each
                            impurity species (density, average charge, A, Z); and global
-                           Ip/V_loop/li_3/beta
+                           Ip/V_loop/li_3/beta and TORAX's volume-averaged Te, ne
 ``core_transport``         TORAX transport coefficients, one model per channel:
                            turbulent (chi_e, chi_i, D_e), neoclassical, ITG, TEM, ETG
 ``pf_active``              per-coil current traces **and coil geometry** (one element per
-                           mesh region, with turns and current limits)
+                           mesh region, with turns and the configured current limits)
 ``wall``                   limiter contour(s) and the conducting structures (vacuum
                            vessel), taken from the TokaMaker mesh
 ``summary``                TORAX scalars at TORAX's own time resolution -- Q, H98,
@@ -60,7 +62,7 @@ IDS                        contents
 The 2-D maps
 ------------
 Each time slice carries ``profiles_2d[0]`` on a rectangular (R,Z) grid (DD ``grid_type``
-index 1), sized by ``n_2d`` and spanning the limiter's bounding box plus a 2% margin. ``psi`` and the
+index 1), sized by ``n_2d`` and spanning the limiter's bounding box (or ``box_2d``) plus a 2% margin. ``psi`` and the
 three field components are sampled from the finite-element solution itself with
 ``equil.get_field_eval()``, so they are the real high-order solution rather than a
 tri-interpolation of the nodal values. ``j_phi`` is reconstructed from the G-S source
@@ -91,8 +93,13 @@ Unit conversions applied on the way in, all easy to get wrong
 
 TMTX maps every TORAX profile onto normalised poloidal flux (``_psi_N``). That is
 written to ``grid.rho_pol_norm`` as ``sqrt(psi_N)``, which is what the DD defines that
-coordinate to be. ``rho_tor_norm`` is deliberately left empty rather than filled with a
-same-shaped array that would silently claim to be a toroidal-flux coordinate.
+coordinate to be, and ``grid.rho_tor_norm`` is TORAX's rho_norm on the same points. TORAX's
+psi_norm = 1 is TokaMaker's psi_N = ``last_surface_factor``.
+
+Every IDS's ``code`` carries the OFT version, commit and repository, the TORAX version
+(``code.library[0]``), and in ``code.parameters`` the run's ``tmtx_dict`` and ``torax_dict``
+as ``save_tmtx_config`` writes them, inside ``<tmtx_config_py>``. Missing values are NaN or
+left unset, never 0.
 
 Outside the IDSs
 ----------------
@@ -106,13 +113,16 @@ parallel currents (``<j.B>/B0``), and only the toroidal total has a home, as
 ``core_profiles`` ``j_phi``. It also holds TORAX's bundled impurity (``n_impurity_total``,
 ``Z_impurity_average``, ``A_impurity``, ``n_impurity_bundled``, ``Z_impurity_bundled``),
 which its transport equations carry as one species, and the main-ion isotope fractions
-``main_ion_fraction_<ion>`` on TORAX's time grid. IMAS readers ignore the group; read it with ``netCDF4.Dataset(path)['tmtx']`` or ``xarray.open_dataset(path, group='tmtx')``.
+``main_ion_fraction_<ion>`` and ``P_fusion`` on TORAX's time grid. The current components
+are repeated at full time resolution as ``j_*_tx`` on ``time`` x ``rho_norm``. On
+``time_tm`` it holds the coupling diagnostics: ``tm_solved``, the ``flattop`` mask, the
+scheduled shape (``target_*``), ``v_loop_tm``, ``coupling_cost`` and every ``err_*``; per
+coil, the configured limits ``coil_limit_min/max`` and the rate-limited bounds of each
+solve ``coil_bound_min/max`` (A-turns); per loop, ``coupling_cost_mean/max``. IMAS readers ignore the group; read it with ``netCDF4.Dataset(path)['tmtx']`` or ``xarray.open_dataset(path, group='tmtx')``.
 
 What is still not written
 -------------------------
-The coupling-error diagnostics (``err_*``, coupling cost), the
-per-solve coil bound "tunnel", the isoflux shape targets and the pulse-phase (flattop)
-mask have no Data Dictionary home, so they stay in the TMTX run object. So do the
+The isoflux, X-point and strike-point targets (``pulse_schedule``), and the
 ECRH and generic driven-current profiles: per-actuator currents would need a
 ``core_sources`` IDS. Everything the physics plots in
 ``pulse_design.py`` draw -- scalars, profiles, coil traces, LCFS evolution, and the R-Z
@@ -244,6 +254,39 @@ def _tx_profiles(tmtx, grid):
                 y = tmtx._extract_tx_profile(tree, "v", tmtx._sawtooth_sample_time(dt, t), load_into_state=None)
                 m[i] = np.interp(grid, tmtx._psi_N, y)
             out[key] = m
+    return out
+
+
+def _tx_on_rho_norm(var, rho_norm):
+    """A TORAX profile as (time, rho_norm). rho_norm is TORAX's widest radial grid (cell
+    centres plus axis and edge); face- and cell-grid profiles are interpolated linearly in rho,
+    a fixed coordinate in TORAX, holding their end values beyond their own grid."""
+    src = next(c for c in ("rho_norm", "rho_face_norm", "rho_cell_norm") if c in var.dims)
+    y = var.transpose("time", src).to_numpy()
+    if src == "rho_norm":
+        return y
+    x = var.coords[src].to_numpy()
+    return np.stack([np.interp(rho_norm, x, row) for row in y])
+
+
+def _rho_tor_on_grid(tmtx, grid):
+    """rho_tor_norm at each psi_N grid point and TokaMaker timepoint, as (n_t, len(grid)).
+
+    TORAX's radial coordinate is the normalised toroidal-flux radius and it carries psi_norm on
+    its face grid, so inverting that map gives rho_tor_norm(psi_N). TORAX's psi_norm = 1 is
+    TokaMaker's psi_N = last_surface_factor. Sampled when TMTX sampled T_e (see _tx_profiles).
+    """
+    dt = tmtx._data_tree
+    psi_norm = dt.profiles.psi_norm
+    rho_face = psi_norm.coords["rho_face_norm"].to_numpy()
+    times = np.asarray(tmtx._tm_times, dtype=float)
+    filled = tmtx._state.get("T_e") or {}
+    out = np.full((times.size, len(grid)), np.nan)
+    for i, t in enumerate(times):
+        if i not in filled:
+            continue
+        pn = psi_norm.sel(time=tmtx._sawtooth_sample_time(dt, t), method="nearest").to_numpy()
+        out[i] = np.interp(np.asarray(grid) / tmtx._last_surface_factor, pn, rho_face)
     return out
 
 
@@ -465,8 +508,9 @@ def _split_annulus(loops):
 # 2-D (R,Z) sampling
 # ---------------------------------------------------------------------------
 
-def _rz_grid(tm, n_2d, pad=0.02):
-    """(R, Z) axes for the 2-D maps, spanning the limiter (else the whole mesh).
+def _rz_grid(tm, n_2d, box=None, pad=0.02):
+    """(R, Z) axes for the 2-D maps. ``box`` is None for the limiter's bounding box (the whole
+    mesh when there is no limiter), "mesh" for the mesh's, or an explicit (R0, R1, Z0, Z1).
 
     ``pad`` widens the box by a fraction of its own size. It is not cosmetic: a limited
     plasma sits against the wall, so with the box drawn exactly on the limiter its
@@ -478,16 +522,17 @@ def _rz_grid(tm, n_2d, pad=0.02):
     nr, nz = (int(n_2d), int(n_2d)) if np.ndim(n_2d) == 0 else (int(n_2d[0]), int(n_2d[1]))
     if nr < 2 or nz < 2:
         return None
-    box = None
-    lims = _limiter_contours(tm) if tm is not None else []
-    if lims:
-        allpts = np.vstack(lims)
-        box = (allpts[:, 0].min(), allpts[:, 0].max(), allpts[:, 1].min(), allpts[:, 1].max())
-    elif tm is not None and getattr(tm, "r", None) is not None:
-        r = np.asarray(tm.r)
-        box = (r[:, 0].min(), r[:, 0].max(), r[:, 1].min(), r[:, 1].max())
-    if box is None:
-        return None
+    if box is None or box == "mesh":
+        lims = _limiter_contours(tm) if (tm is not None and box is None) else []
+        box = None
+        if lims:
+            allpts = np.vstack(lims)
+            box = (allpts[:, 0].min(), allpts[:, 0].max(), allpts[:, 1].min(), allpts[:, 1].max())
+        elif tm is not None and getattr(tm, "r", None) is not None:
+            r = np.asarray(tm.r)
+            box = (r[:, 0].min(), r[:, 0].max(), r[:, 1].min(), r[:, 1].max())
+        if box is None:
+            return None
     r0, r1, z0, z1 = box
     dr, dz = pad * (r1 - r0), pad * (z1 - z0)
     return np.linspace(r0 - dr, r1 + dr, nr), np.linspace(z0 - dz, z1 + dz, nz)
@@ -775,12 +820,13 @@ def _set(node, name, value):
 
 
 def _put_profile(node, name, arr):
-    """Assign a 1-D profile when it has any finite content."""
+    """Assign a 1-D profile when it has any finite content. Points with no value stay NaN:
+    a zero would read as real data."""
     if arr is None:
         return
     a = np.asarray(arr, dtype=float)
     if a.size and np.isfinite(a).any():
-        node[name] = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+        node[name] = np.where(np.isfinite(a), a, np.nan)
 
 
 def _fill_constraints(ts, state, snap, i, xpts_achieved, ip_target):
@@ -843,10 +889,10 @@ def _fill_profiles_2d(ts, maps, grid_2d):
     for name, arr in maps.items():
         a = np.asarray(arr, dtype=float)
         if a.size and np.isfinite(a).any():
-            p2[name] = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+            p2[name] = np.where(np.isfinite(a), a, np.nan)
 
 
-def _build_equilibrium(f, state, times, grid, comment, snaps, r0, b0, grid_2d=None):
+def _build_equilibrium(f, state, times, grid, comment, snaps, r0, b0, solved, grid_2d=None):
     eq = f.new("equilibrium")
     _stamp(eq, comment)
     n_t = len(times)
@@ -863,6 +909,12 @@ def _build_equilibrium(f, state, times, grid, comment, snaps, r0, b0, grid_2d=No
     for i in range(n_t):
         ts = eq.time_slice[i]
         ts.time = float(times[i])
+        # Whether the coupling's last TokaMaker loop solved this slice. When it did not, the
+        # equilibrium object still holds an earlier loop's solve or the unconverged iterate.
+        ts.convergence.result.name = "converged" if solved[i] else "unconverged"
+        ts.convergence.result.index = 1 if solved[i] else 10
+        ts.convergence.result.description = ("Converged case with plasma" if solved[i]
+                                             else "Unconverged case with plasma")
         s = snaps.get(i, {})
         g = ts.global_quantities
 
@@ -959,8 +1011,10 @@ def _build_equilibrium(f, state, times, grid, comment, snaps, r0, b0, grid_2d=No
     return eq
 
 
-def _build_core_profiles(f, state, results, times, grid, comment, tx, a_i):
-    """``tx`` is :func:`_tx_profiles`; ``a_i`` the main-ion mass (amu) at each timepoint."""
+def _build_core_profiles(f, state, results, times, grid, comment, tx, a_i, rho_tor, vol_avg):
+    """``tx`` is :func:`_tx_profiles`; ``a_i`` the main-ion mass (amu) at each timepoint;
+    ``rho_tor`` (n_t, len(grid)) is :func:`_rho_tor_on_grid`; ``vol_avg`` maps a
+    global_quantities name to TORAX's own volume average at each timepoint."""
     cp = f.new("core_profiles")
     _stamp(cp, comment)
     n_t = len(times)
@@ -981,16 +1035,18 @@ def _build_core_profiles(f, state, results, times, grid, comment, tx, a_i):
         p = cp.profiles_1d[i]
         p.time = float(times[i])
         p.grid.rho_pol_norm = rho_pol
+        if np.isfinite(rho_tor[i]).any():
+            p.grid.rho_tor_norm = rho_tor[i]
         # TORAX's own psi, so the TORAX and TokaMaker flux ladders can be compared
         # directly. TMTX stores it in TokaMaker's Wb/rad basis; the DD wants Wb.
         psi_tx = mats.get("psi_tx")
         if psi_tx is not None and np.isfinite(psi_tx[i]).any():
-            p.grid.psi = np.nan_to_num(psi_tx[i], nan=0.0) * _TWO_PI
+            p.grid.psi = psi_tx[i] * _TWO_PI
 
         def put(node, name, key, scale=1.0):
             m = mats.get(key)
             if m is not None and np.isfinite(m[i]).any():
-                node[name] = np.nan_to_num(m[i], nan=0.0) * scale
+                node[name] = m[i] * scale
 
         # IMAS specifies temperature in eV; TMTX/TORAX carry keV.
         put(p.electrons, "temperature", "T_e", _KEV_TO_EV)
@@ -1022,7 +1078,7 @@ def _build_core_profiles(f, state, results, times, grid, comment, tx, a_i):
                 ion.element[0].a = props.A
                 ion.element[0].z_n = props.Z
             if "T_i" in mats and np.isfinite(mats["T_i"][i]).any():
-                p.t_i_average = np.nan_to_num(mats["T_i"][i], nan=0.0) * _KEV_TO_EV
+                p.t_i_average = mats["T_i"][i] * _KEV_TO_EV
         put(p, "q", "q_prof_tx")
         put(p, "pressure_thermal", "p_prof_tx")
         # TORAX j_total is <j_phi/R>/<1/R> (Felici 2011 eq. 6.20), the DD's j_phi. The
@@ -1032,8 +1088,8 @@ def _build_core_profiles(f, state, results, times, grid, comment, tx, a_i):
         eta = mats.get("eta_prof")
         if eta is not None and np.isfinite(eta[i]).any():
             with np.errstate(divide="ignore", invalid="ignore"):
-                sigma = np.where(eta[i] > 0, 1.0 / eta[i], 0.0)
-            p.conductivity_parallel = np.nan_to_num(sigma, nan=0.0, posinf=0.0)
+                sigma = np.where(eta[i] > 0, 1.0 / eta[i], np.nan)
+            p.conductivity_parallel = sigma
 
     g = cp.global_quantities
     for name, key in (("ip", "Ip_tx"), ("v_loop", "vloop_tx"), ("li_3", "l_i_tx"),
@@ -1041,15 +1097,55 @@ def _build_core_profiles(f, state, results, times, grid, comment, tx, a_i):
                       ("current_non_inductive", "Ip_ni_tx")):
         arr = _column(state, key, n_t)
         if np.isfinite(arr).any():
-            g[name] = np.nan_to_num(arr, nan=0.0)
-    # TMTX stores no true volume average, so these are radial profile means. They are
-    # written because the DD has the slot and the plots look for it, but they are means
-    # over the psi_N grid, not volume-weighted.
-    for name, key, scale in (("t_e_volume_average", "T_e", _KEV_TO_EV),
-                             ("n_e_volume_average", "n_e", 1.0)):
-        m = mats.get(key)
-        if m is not None and np.isfinite(m).any():
-            g[name] = np.nan_to_num(np.nanmean(m, axis=1), nan=0.0) * scale
+            g[name] = arr
+    for name, arr in vol_avg.items():
+        if arr is not None and np.isfinite(arr).any():
+            g[name] = arr
+    return cp
+
+
+def _build_core_profiles_tx(f, dt, last_surface_factor, comment):
+    """core_profiles occurrence 1: TORAX's profiles at every TORAX output time.
+
+    Occurrence 0 holds what TMTX sampled at each TokaMaker timepoint, the profiles the coupling
+    used. This one is the full time resolution, for playback and for whatever happens between
+    equilibria (sawteeth, transients). It sits on TORAX's own grid, rho_norm, which is
+    rho_tor_norm; rho_pol_norm and psi are given at each time. As in occurrence 0, rho_pol_norm
+    is sqrt of TokaMaker's psi_N, which is TORAX's psi_norm times last_surface_factor, and psi
+    carries TokaMaker's sign (minus TORAX's COCOS 11 psi; see TMTX _tx_update).
+    """
+    prof = dt.profiles
+    rho = dt["rho_norm"].to_numpy()
+    times = prof.T_e.coords["time"].to_numpy().astype(float)
+    m = {name: _tx_on_rho_norm(getattr(prof, name), rho)
+         for name in ("T_e", "T_i", "n_e", "n_i", "psi", "psi_norm", "q", "pressure_thermal_total",
+                      "j_toroidal_total", "sigma_parallel", "Z_eff")
+         if hasattr(prof, name)}
+    rho_pol = np.sqrt(np.clip(m["psi_norm"], 0.0, None) * last_surface_factor)
+
+    cp = f.new("core_profiles")
+    _stamp(cp, comment)
+    cp.time = times
+    cp.profiles_1d.resize(times.size)
+    for i, t in enumerate(times):
+        p = cp.profiles_1d[i]
+        p.time = float(t)
+        p.grid.rho_tor_norm = rho
+        p.grid.rho_pol_norm = rho_pol[i]
+        p.grid.psi = -m["psi"][i]
+        p.electrons.temperature = m["T_e"][i] * _KEV_TO_EV
+        p.electrons.density = m["n_e"][i]
+        p.t_i_average = m["T_i"][i] * _KEV_TO_EV
+        p.ion.resize(1)
+        p.ion[0].name = "DT"   # TORAX's bundled main ion, as ion[0] of occurrence 0
+        p.ion[0].temperature = m["T_i"][i] * _KEV_TO_EV
+        p.ion[0].density = m["n_i"][i]
+        p.q = m["q"][i]
+        p.pressure_thermal = m["pressure_thermal_total"][i]
+        p.j_phi = m["j_toroidal_total"][i]   # <j_phi/R>/<1/R>, as in occurrence 0
+        p.conductivity_parallel = m["sigma_parallel"][i]
+        if "Z_eff" in m:
+            p.zeff = m["Z_eff"][i]
     return cp
 
 
@@ -1101,7 +1197,7 @@ def _build_core_transport(f, state, times, grid, comment):
                 row = mats[key][i]
                 if not np.isfinite(row).any():
                     continue
-                vals = np.nan_to_num(row, nan=0.0)
+                vals = row
                 if channel == "chi_e":
                     m.electrons.energy.d = vals
                 elif channel == "d_e":
@@ -1149,7 +1245,7 @@ def _build_pf_active(f, tm, equils, times, comment, coil_bounds=None):
     for k, nm in enumerate(names):
         coil = pf.coil[k]
         coil.name = nm
-        coil.current.data = np.nan_to_num(cur[k], nan=0.0)
+        coil.current.data = cur[k]
         info = coil_sets.get(nm, {})
         subs = info.get("sub_coils") or []
         elements = [(sub.get("name", nm), float(sub.get("nturns", 1.0)),
@@ -1299,7 +1395,7 @@ def _summary_node(s, path):
 def _put_summary(s, path, values):
     """Assign a time trace to ``<path>.value``; False when the DD has no such node."""
     try:
-        _summary_node(s, path).value = np.nan_to_num(values, nan=0.0)
+        _summary_node(s, path).value = np.asarray(values, dtype=float)
         return True
     except (AttributeError, KeyError, TypeError):
         return False
@@ -1341,6 +1437,12 @@ def _build_summary(f, tmtx, results, comment, r0, b0_scalar):
     if p_rad and _put_summary(s, "global_quantities.power_radiated", np.sum(p_rad, axis=0)):
         written += 1
 
+    # The DD's fusion.power is the power coupled to the plasma, i.e. the alpha power; the rest
+    # of TORAX's P_fusion leaves as neutrons.
+    p_fus, p_alpha = trace("P_fusion"), trace("P_alpha_total")
+    if p_fus is not None and p_alpha is not None:
+        written += _put_summary(s, "fusion.neutron_power_total", p_fus - p_alpha)
+
     # Current decomposition: TORAX reports the bootstrap fraction, the DD wants the
     # current itself, and the ohmic current is what the transformer still has to drive.
     ip = trace("Ip")
@@ -1364,7 +1466,7 @@ def _build_summary(f, tmtx, results, comment, r0, b0_scalar):
             if ndim == 0:
                 s.global_quantities[field].value = float(val)
             elif series_val is not None:
-                s.global_quantities[field].value = np.nan_to_num(series_val, nan=0.0)
+                s.global_quantities[field].value = series_val
             else:
                 s.global_quantities[field].value = np.full(t.size, float(val))
         except (AttributeError, KeyError, TypeError):
@@ -1376,6 +1478,8 @@ def _build_summary(f, tmtx, results, comment, r0, b0_scalar):
 _TMTX_GROUP_SCALARS = [
     ("P_LH_martin", "P_LH_martin", "W", "L-H threshold power, Martin et al. 2008 scaling with TORAX's (2/M_eff) isotope factor"),
     ("P_LH_delabie", "P_LH_delabie", "W", "L-H threshold power, Delabie et al. 2026 scaling"),
+    ("P_fusion", "P_fusion", "W", "Total fusion power, alpha plus neutron (TORAX P_fusion); "
+                                  "summary fusion.power is the alpha part"),
 ]
 
 # TMTX state profile -> variable in the ``tmtx`` group: (state key, written name, description).
@@ -1388,6 +1492,15 @@ _TMTX_GROUP_PROFILES = [
                                 "<j_phi/R>/<1/R> (TORAX j_non_inductive)"),
 ]
 
+# The same components at TORAX's full time resolution, on its rho_norm grid as core_profiles
+# occurrence 1: (TORAX name, written name)
+_TMTX_GROUP_TX_CURRENTS = [
+    ("j_toroidal_ohmic", "j_ohmic_tx"),
+    ("j_toroidal_bootstrap", "j_bootstrap_tx"),
+    ("j_toroidal_non_inductive", "j_non_inductive_tx"),
+    ("j_toroidal_external", "j_external_tx"),
+]
+
 # TORAX's bundled impurity: the single effective species its transport equations carry, which
 # the DD's per-species core_profiles ions cannot hold. (TORAX name, units, description)
 _TMTX_GROUP_TX_PROFILES = [
@@ -1398,76 +1511,183 @@ _TMTX_GROUP_TX_PROFILES = [
     ("Z_impurity_bundled", "", "Charge of the bundled impurity (TORAX Z_impurity_bundled)"),
 ]
 
+# TMTX per-timepoint state with no DD home: (state key, written name, units, description).
+# The shape targets are what pulse_design's movie frames print; the equilibrium IDS holds the
+# shape TokaMaker achieved.
+_TMTX_GROUP_TM_SERIES = [
+    ("a", "target_minor_radius", "m", "Scheduled minor radius (TMTX state a)"),
+    ("kappa", "target_elongation", "", "Scheduled elongation (TMTX state kappa)"),
+    ("delta", "target_triangularity", "", "Scheduled triangularity (TMTX state delta)"),
+    ("vloop_tm", "v_loop_tm", "V", "Loop voltage from TokaMaker's flux evolution (TMTX state vloop_tm)"),
+    ("coupling_cost", "coupling_cost", "", "Coupling-convergence cost of the last loop (TMTX state coupling_cost)"),
+]
+
+
+def _final_loop(tmtx):
+    """The last coupling loop that solved any TokaMaker slice, as TMTX itself takes it."""
+    return max((k[0] for k in tmtx._tm_stats), default=tmtx._current_loop)
+
 
 def _write_tmtx_group(tmtx, path, grid):
     """Append TMTX/TORAX outputs with no DD home to a non-IMAS ``tmtx`` group of a written .nc."""
     import netCDF4
 
+    dt = tmtx._data_tree
     series = {out: (_tx_series(tmtx, name), units, doc) for name, out, units, doc in _TMTX_GROUP_SCALARS}
     # Main-ion mix (TORAX bundles it into core_profiles ion[0]), one trace per isotope
-    fr = getattr(tmtx._data_tree.scalars, "main_ion_fractions", None)
+    fr = getattr(dt.scalars, "main_ion_fractions", None)
     if fr is not None:
         for ion in fr.coords["main_ion"].values:
             series[f"main_ion_fraction_{ion}"] = (
                 {"x": fr.coords["time"].values, "y": fr.sel(main_ion=ion).to_numpy()}, "",
                 f"Fraction of the main-ion density that is {ion} (TORAX main_ion_fractions)")
     series = {out: v for out, v in series.items() if v[0] is not None}
+    t_tx = dt.profiles.T_e.coords["time"].to_numpy().astype(float)
+    rho = dt["rho_norm"].to_numpy()
+    tx_currents = {out: _tx_on_rho_norm(getattr(dt.profiles, name), rho)
+                   for name, out in _TMTX_GROUP_TX_CURRENTS if hasattr(dt.profiles, name)}
+
     times = np.asarray(tmtx._tm_times, dtype=float)
-    profiles = {out: (_profile_matrix(tmtx._state.get(key), times.size, grid), "A/m^2", doc)
+    n_t = times.size
+    profiles = {out: (_profile_matrix(tmtx._state.get(key), n_t, grid), "A/m^2", doc)
                 for key, out, doc in _TMTX_GROUP_PROFILES}
     tx = _tx_profiles(tmtx, grid)
     profiles.update({name: (tx[name], units, doc) for name, units, doc in _TMTX_GROUP_TX_PROFILES if name in tx})
     profiles = {out: v for out, v in profiles.items() if np.isfinite(v[0]).any()}
-    if not series:
-        print("  [warn] no P_LH or main-ion traces on the TORAX data tree; not written to the tmtx group")
-    if not profiles:
-        print("  [warn] no current or impurity profiles found; not written to the tmtx group")
-    if not series and not profiles:
-        return
+
+    loop = _final_loop(tmtx)
+    tm_series = {
+        "tm_solved": (np.array([(loop, i) in tmtx._tm_stats for i in range(n_t)], dtype="i1"), "",
+                      f"1 where the last TokaMaker loop ({loop}) solved this timepoint, as in "
+                      "equilibrium time_slice convergence.result"),
+        "flattop": (np.asarray(tmtx._flattop, dtype="i1"), "", "1 inside the flattop window (TMTX _flattop)"),
+    }
+    for key, out, units, doc in _TMTX_GROUP_TM_SERIES:
+        tm_series[out] = (_column(tmtx._state, key, n_t), units, doc)
+    for key in sorted(k for k in tmtx._state if k.startswith("err_")):
+        tm_series[key] = (_column(tmtx._state, key, n_t), "",
+                          f"TokaMaker vs TORAX mismatch at the last loop (TMTX state {key})")
+
+    # Coil bounds in A-turns: the configured limit, and the per-solve box the rate limiter
+    # applied in the last loop (the "tunnel"; NaN where no rate limit was active)
+    static = getattr(tmtx, "_coil_bounds_global", None) or {}   # unset when bounds were never configured
+    history = tmtx._coil_bounds_history
+    coils = sorted(set(static) | {c for b in history.values() for c in b})
+    tunnel = np.full((2, n_t, len(coils)), np.nan)
+    for i, bounds in history.items():
+        for k, c in enumerate(coils):
+            if c in bounds:
+                tunnel[:, i, k] = bounds[c]
+    cost = tmtx._coupling_cost_history
+
     with netCDF4.Dataset(str(path), "a") as ds:
         g = ds.createGroup("tmtx")
         g.description = ("Non-IMAS TokaMaker+TORAX outputs with no Data Dictionary home. "
-                         "Scalars are on TORAX's time grid (time); profiles are on the "
-                         "TokaMaker_TORAX timepoints (time_tm, = core_profiles time) and "
-                         "normalised poloidal flux (psi_norm).")
-        if series:
-            # All TORAX scalars share one time grid; resample defensively onto the longest
-            t = max((v[0]["x"] for v in series.values()), key=len)
-            g.createDimension("time", t.size)
-            tv = g.createVariable("time", "f8", ("time",))
-            tv[:] = t
-            tv.units = "s"
-            for out, (src, units, doc) in series.items():
-                v = g.createVariable(out, "f8", ("time",))
-                v[:] = _resample(src, t)
-                v.units = units
-                v.description = doc
-        if profiles:
-            g.createDimension("time_tm", times.size)
-            g.createDimension("psi_norm", grid.size)
-            tv = g.createVariable("time_tm", "f8", ("time_tm",))
-            tv[:] = times
-            tv.units = "s"
-            pv = g.createVariable("psi_norm", "f8", ("psi_norm",))
-            pv[:] = grid
-            pv.description = "Normalised poloidal flux; core_profiles grid.rho_pol_norm is sqrt(psi_norm)"
-            # Timepoints the run never filled stay NaN, as in _profile_matrix
-            for out, (m, units, doc) in profiles.items():
-                v = g.createVariable(out, "f8", ("time_tm", "psi_norm"))
-                v[:] = m
-                v.units = units
-                v.description = doc
+                         "Scalars and *_tx profiles are on TORAX's time grid (time, = core_profiles "
+                         "occurrence 1 time) and rho_norm; the rest are on the TokaMaker_TORAX "
+                         "timepoints (time_tm, = core_profiles occurrence 0 time) and normalised "
+                         "poloidal flux (psi_norm).")
+        g.final_loop = int(loop)
+
+        g.createDimension("time", t_tx.size)
+        tv = g.createVariable("time", "f8", ("time",))
+        tv[:] = t_tx
+        tv.units = "s"
+        for out, (src, units, doc) in series.items():
+            v = g.createVariable(out, "f8", ("time",))
+            v[:] = _resample(src, t_tx)
+            v.units = units
+            v.description = doc
+        g.createDimension("rho_norm", rho.size)
+        rv = g.createVariable("rho_norm", "f8", ("rho_norm",))
+        rv[:] = rho
+        rv.description = "TORAX rho_norm, = rho_tor_norm"
+        for out, m in tx_currents.items():
+            v = g.createVariable(out, "f8", ("time", "rho_norm"))
+            v[:] = m
+            v.units = "A/m^2"
+            v.description = f"{out[:-3]} toroidal current density <j_phi/R>/<1/R> at every TORAX time"
+
+        g.createDimension("time_tm", n_t)
+        g.createDimension("psi_norm", grid.size)
+        tv = g.createVariable("time_tm", "f8", ("time_tm",))
+        tv[:] = times
+        tv.units = "s"
+        pv = g.createVariable("psi_norm", "f8", ("psi_norm",))
+        pv[:] = grid
+        pv.description = "Normalised poloidal flux; core_profiles grid.rho_pol_norm is sqrt(psi_norm)"
+        # Timepoints the run never filled stay NaN, as in _profile_matrix
+        for out, (m, units, doc) in profiles.items():
+            v = g.createVariable(out, "f8", ("time_tm", "psi_norm"))
+            v[:] = m
+            v.units = units
+            v.description = doc
+        for out, (y, units, doc) in tm_series.items():
+            v = g.createVariable(out, y.dtype, ("time_tm",))
+            v[:] = y
+            v.units = units
+            v.description = doc
+
+        g.createDimension("coil", len(coils))
+        cv = g.createVariable("coil_name", str, ("coil",))
+        for k, c in enumerate(coils):
+            cv[k] = c
+        for j, side in enumerate(("min", "max")):
+            v = g.createVariable(f"coil_limit_{side}", "f8", ("coil",))
+            v[:] = [static[c][j] if c in static else np.nan for c in coils]
+            v.units = "A-turns"
+            v.description = f"Configured coil current {side}imum (TMTX _coil_bounds_global)"
+            v = g.createVariable(f"coil_bound_{side}", "f8", ("time_tm", "coil"))
+            v[:] = tunnel[j]
+            v.units = "A-turns"
+            v.description = (f"Rate-limited coil current {side}imum each solve of the last loop "
+                             "used (TMTX _coil_bounds_history)")
+
+        g.createDimension("loop", len(cost))
+        lv = g.createVariable("loop", "i4", ("loop",))
+        lv[:] = [c["loop"] for c in cost]
+        for key in ("cost_mean", "cost_max"):
+            v = g.createVariable(f"coupling_{key}", "f8", ("loop",))
+            v[:] = [c[key] for c in cost]
+            v.description = f"Coupling-convergence cost per loop, {key[5:]} over timepoints"
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def toktox_to_ids(tmtx, *, npsi=None, npsi_fsa=64, n_2d=(129, 257), fields_2d=_FIELDS_2D_ALL,
-                comment=None, verbose=True):
+def _code_info(tmtx):
+    """``code`` fields for every IDS: OFT version and commit, TORAX version, and the run's
+    config (tmtx_dict, torax_dict as save_tmtx_config writes them) as the DD's XML parameters."""
+    import subprocess
+    import tempfile
+    import OpenFUSIONToolkit
+    import torax
+
+    oft_dir = pathlib.Path(OpenFUSIONToolkit.__file__).parent
+
+    def git(*args):
+        r = subprocess.run(["git", "-C", str(oft_dir), *args], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    with tempfile.TemporaryDirectory() as d:
+        cfg = pathlib.Path(tmtx.save_tmtx_config(save_path=str(pathlib.Path(d) / "tmtx_config.py")))
+        config_py = cfg.read_text()
+    assert "]]>" not in config_py
+    return {"name": "TokaMaker_TORAX",
+            # A source-tree install leaves the CMake placeholder unfilled; the commit then says it all
+            "version": "" if "@" in OpenFUSIONToolkit.__version__ else OpenFUSIONToolkit.__version__,
+            "commit": git("describe", "--always", "--dirty", "--abbrev=40"),
+            "repository": git("remote", "get-url", "origin"),
+            "parameters": f"<parameters><tmtx_config_py><![CDATA[{config_py}]]></tmtx_config_py></parameters>",
+            "torax_version": str(torax.__version__)}
+
+
+def toktox_to_ids(tmtx, *, npsi=None, npsi_fsa=64, n_2d=(129, 257), box_2d=None,
+                  fields_2d=_FIELDS_2D_ALL, comment=None, verbose=True):
     """Build the IDS set for a completed ``TokaMaker_TORAX`` run.
 
-    Returns ``{ids_name: ids}``. Use :func:`save_toktox_imas` to write them to a file;
+    Returns ``{ids_name: ids}``, with ``"core_profiles:1"`` for the second occurrence. Use :func:`save_toktox_imas` to write them to a file;
     this is the entry point if you want to inspect or post-process them first.
 
     Every equilibrium quantity is read from the live TokaMaker objects in
@@ -1483,6 +1703,8 @@ def toktox_to_ids(tmtx, *, npsi=None, npsi_fsa=64, n_2d=(129, 257), fields_2d=_F
             a real trace, so this is the main cost of the export.
         n_2d: ``(nR, nZ)`` size of the 2-D maps, spanning the limiter's bounding box
             plus a small margin. ``None`` writes no ``profiles_2d`` at all.
+        box_2d: extent of the 2-D maps: None for the limiter's bounding box, "mesh" for the
+            whole mesh's, or (R0, R1, Z0, Z1) in metres.
         fields_2d: which 2-D maps to sample -- any of ``("psi", "b_field", "j_phi")``.
         comment: free text stored in every IDS's ``ids_properties.comment``.
         verbose: report how many timepoints yielded a usable equilibrium.
@@ -1502,7 +1724,7 @@ def toktox_to_ids(tmtx, *, npsi=None, npsi_fsa=64, n_2d=(129, 257), fields_2d=_F
 
     equils = state.get("equil") or {}
     tm = _machine(tmtx, equils)
-    grid_2d = _rz_grid(tm, n_2d) if fields_2d else None
+    grid_2d = _rz_grid(tm, n_2d, box_2d) if fields_2d else None
     if verbose and n_2d is not None and fields_2d and grid_2d is None:
         print("  [warn] no limiter or mesh found, so no 2-D (R,Z) maps are written")
     # Trace the flux-surface averages out to the run's own edge surface, the one TORAX's geometry and
@@ -1532,14 +1754,29 @@ def toktox_to_ids(tmtx, *, npsi=None, npsi_fsa=64, n_2d=(129, 257), fields_2d=_F
         b0 = np.zeros(n_t)
     b0_scalar = float(np.nanmedian(b0)) if np.isfinite(b0).any() else np.nan
 
-    coil_bounds = getattr(tmtx, "_coil_bounds", None)
+    # The configured limits, not _coil_bounds, which the rate limiter rewrites every solve
+    coil_bounds = getattr(tmtx, "_coil_bounds_global", None)
+    loop = _final_loop(tmtx)
+    solved = [(loop, i) in tmtx._tm_stats for i in range(n_t)]
+    if verbose and not all(solved):
+        print(f"  {n_t - sum(solved)}/{n_t} timepoints unsolved in loop {loop}: "
+              f"t = {', '.join(f'{t:.4g}' for t, ok in zip(times, solved) if not ok)}")
     _imas, f = _new_factory()
     tx = _tx_profiles(tmtx, grid)
     a_i = _resample(_tx_series(tmtx, "A_i"), times)
+    # TORAX's own volume averages (dV-weighted), at the TokaMaker timepoints
+    vol_avg = {}
+    for name, key, scale in (("t_e_volume_average", "T_e_volume_avg", _KEV_TO_EV),
+                             ("n_e_volume_average", "n_e_volume_avg", 1.0)):
+        y = _resample(_tx_series(tmtx, key), times)
+        vol_avg[name] = None if y is None else y * scale
     out = {"equilibrium": _build_equilibrium(f, state, times, grid, comment, snaps, r0, b0,
-                                             grid_2d=grid_2d),
+                                             solved, grid_2d=grid_2d),
            "core_profiles": _build_core_profiles(f, state, results, times, grid, comment, tx,
-                                                 np.full(n_t, np.nan) if a_i is None else a_i)}
+                                                 np.full(n_t, np.nan) if a_i is None else a_i,
+                                                 _rho_tor_on_grid(tmtx, grid), vol_avg),
+           "core_profiles:1": _build_core_profiles_tx(f, tmtx._data_tree, tmtx._last_surface_factor,
+                                                      comment)}
     for name, ids in (("core_transport", _build_core_transport(f, state, times, grid, comment)),
                       ("pf_active", _build_pf_active(f, tm, equils, times, comment,
                                                      coil_bounds=coil_bounds)),
@@ -1547,11 +1784,19 @@ def toktox_to_ids(tmtx, *, npsi=None, npsi_fsa=64, n_2d=(129, 257), fields_2d=_F
                       ("summary", _build_summary(f, tmtx, results, comment, r0, b0_scalar))):
         if ids is not None:
             out[name] = ids
+
+    code = _code_info(tmtx)
+    for ids in out.values():
+        for field in ("name", "version", "commit", "repository", "parameters"):
+            ids.code[field] = code[field]
+        ids.code.library.resize(1)
+        ids.code.library[0].name = "torax"
+        ids.code.library[0].version = code["torax_version"]
     return out
 
 
-def save_toktox_imas(tmtx, path, *, npsi=None, npsi_fsa=64, n_2d=(129, 257),
-                   fields_2d=_FIELDS_2D_ALL, comment=None, validate=True, verbose=True):
+def save_toktox_imas(tmtx, path, *, npsi=None, npsi_fsa=64, n_2d=(129, 257), box_2d=None,
+                     fields_2d=_FIELDS_2D_ALL, comment=None, validate=True, verbose=True):
     """Write a completed TokaMaker+TORAX run to a single IMAS netCDF file.
 
     Call it after ``fly()``. It reads the run's in-memory state -- including the live
@@ -1565,6 +1810,7 @@ def save_toktox_imas(tmtx, path, *, npsi=None, npsi_fsa=64, n_2d=(129, 257),
         npsi: number of normalised-flux points; see :func:`toktox_to_ids`.
         npsi_fsa: surfaces traced per timepoint for the flux-surface averages.
         n_2d: ``(nR, nZ)`` size of the 2-D (R,Z) maps, or None to omit them.
+        box_2d: extent of the 2-D maps; see :func:`toktox_to_ids`.
         fields_2d: which 2-D maps to write; see :func:`toktox_to_ids`.
         comment: stored in every IDS's ``ids_properties.comment``.
         validate: run each IDS through the DD validator before writing.
@@ -1573,8 +1819,8 @@ def save_toktox_imas(tmtx, path, *, npsi=None, npsi_fsa=64, n_2d=(129, 257),
         The path written.
     """
     imas, _ = _new_factory()
-    ids_set = toktox_to_ids(tmtx, npsi=npsi, npsi_fsa=npsi_fsa, n_2d=n_2d,
-                          fields_2d=fields_2d, comment=comment, verbose=verbose)
+    ids_set = toktox_to_ids(tmtx, npsi=npsi, npsi_fsa=npsi_fsa, n_2d=n_2d, box_2d=box_2d,
+                            fields_2d=fields_2d, comment=comment, verbose=verbose)
     out = pathlib.Path(path).expanduser()
     if out.suffix == ".nc":
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1587,8 +1833,8 @@ def save_toktox_imas(tmtx, path, *, npsi=None, npsi_fsa=64, n_2d=(129, 257),
             except Exception as exc:
                 print(f"  [warn] {name} failed DD validation: {exc}")
     with imas.DBEntry(str(out), "w") as entry:
-        for ids in ids_set.values():
-            entry.put(ids)
+        for key, ids in ids_set.items():
+            entry.put(ids, int(key.partition(":")[2] or 0))
     if out.suffix == ".nc":
         _write_tmtx_group(tmtx, out, _psi_grid(tmtx, npsi))
     size = out.stat().st_size / 1e6 if out.exists() else float("nan")
